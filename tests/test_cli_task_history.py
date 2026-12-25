@@ -1,8 +1,10 @@
 """One-shot CLI requests share a database, not a task's notes."""
 
 from contextlib import closing
+from threading import Thread
 
 from freefall import cli
+from freefall.act.quartz import DryRunBackend
 from freefall.brain.prompt import system_prompt
 from freefall.providers.fake import FakeProvider
 from freefall.tasks import TaskStore
@@ -135,3 +137,58 @@ def test_the_prompt_says_the_tasks_block_is_context_not_the_task():
     )
     for word in ("Tasks: block", "#ID [status] title", "task activate ID", "task done ID"):
         assert word in line
+
+
+def run_live_with_a_second_run_during_it(monkeypatch, tmp_path, second_args):
+    """A live CLI run of "same job"; while it waits for its first model reply, a second
+    `cli.main(second_args)` starts in a thread of its own, as another process would.
+    Returns the second run's exit code and the task rows it left behind, read before
+    the first run goes on. Nothing real is injected: the input backend only records."""
+    _fake_capture(monkeypatch)
+    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: DryRunBackend())
+    seen = []
+
+    class DuringFirstReply(FakeProvider):
+        started = False
+
+        async def stream(self, *args, **kwargs):
+            if not self.started:
+                self.started = True
+                codes = []
+                second = Thread(target=lambda: codes.append(cli.main(second_args)))
+                second.start()
+                second.join()
+                with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
+                    seen.append((codes, [(t.id, t.status) for t in store.list()]))
+            async for chunk in super().stream(*args, **kwargs):
+                yield chunk
+
+    planner = DuringFirstReply(script=['done "ok"\n'])
+    monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
+    cfg = cli.Config(  # a real model's spec: a scripted one is refused before the lock is asked for
+        provider="ollama:test",
+        decider="fake",
+        data_dir=str(tmp_path),
+        runs_dir=str(tmp_path / "runs"),
+        max_turns=3,
+    )
+    monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
+    assert cli.main(["run", "--live", "--yes-live", "--text", "same job", "--no-tap"]) == 0
+    [(code, rows)] = seen
+    return code[0], rows
+
+
+def test_a_second_live_run_of_the_same_text_while_the_first_acts_leaves_its_task_active(monkeypatch, tmp_path):
+    # Public #3034 review: the first run is refused nothing; the second is refused by the
+    # acting lock and must have touched nothing, neither the first task nor a row of its own.
+    code, rows = run_live_with_a_second_run_during_it(
+        monkeypatch, tmp_path, ["run", "--live", "--yes-live", "--text", "same job", "--no-tap"]
+    )
+    assert code == 2 and rows == [(1, "active")]
+
+
+def test_a_dry_run_of_the_same_text_beside_an_acting_run_does_not_close_its_task(monkeypatch, tmp_path):
+    # A dry-run takes no lock and runs beside the acting run; that run's task is not an
+    # earlier attempt of it. (The dry-run registers its own row, as any new request does.)
+    code, rows = run_live_with_a_second_run_during_it(monkeypatch, tmp_path, ["run", "--text", "same job", "--no-tap"])
+    assert code == 0 and dict(rows)[1] != "done" and 2 in dict(rows)
