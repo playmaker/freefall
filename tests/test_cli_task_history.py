@@ -60,15 +60,16 @@ def test_another_cli_process_cannot_redirect_a_pending_note(monkeypatch, tmp_pat
 def test_a_job_that_runs_during_startup_does_not_duplicate_the_request(monkeypatch, tmp_path):
     from freefall.brain import Brain
 
-    run = Brain.run
+    run = Brain._run
 
-    async def run_after_other_job(self, task):
+    async def another_job_takes_and_frees_the_active_slot(self, task):
+        # Between this request's registration (under the acting lock) and its first turn.
         with closing(TaskStore(tmp_path / "tasks.sqlite")) as other:
             job = other.add("parallel job", activate=True)
             other.done(job.id)
         return await run(self, task)
 
-    monkeypatch.setattr(Brain, "run", run_after_other_job)
+    monkeypatch.setattr(Brain, "_run", another_job_takes_and_frees_the_active_slot)
     prompts = run_request(monkeypatch, tmp_path, "my job", 'done "ok"\n')
     assert "[active] my job" in prompts[0]
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
@@ -86,9 +87,8 @@ def test_an_unfinished_task_can_be_explicitly_reactivated(monkeypatch, tmp_path)
 
 
 def test_a_rerun_of_the_same_request_closes_only_its_own_earlier_attempts(monkeypatch, tmp_path):
-    # A run that ends on max_turns leaves its request unfinished (public #3034).
-    # Re-running the same --text used to leave another queued row each time, and
-    # every later prompt listed all of them; another task stays resumable.
+    # A run that ends on max_turns leaves its request unfinished (public #3034). Re-running
+    # the same --text closes those attempts. Another unfinished task stays resumable.
     run_request(monkeypatch, tmp_path, "other job", 'note "other note"\n', max_turns=1)
     run_request(monkeypatch, tmp_path, "same job", 'note "first try"\n', max_turns=1)
     prompts = run_request(monkeypatch, tmp_path, "same job", 'note "second try"\n', max_turns=1)
@@ -98,9 +98,11 @@ def test_a_rerun_of_the_same_request_closes_only_its_own_earlier_attempts(monkey
     assert "[queued] other job" in prompts[0] and "#3 [" not in prompts[0] and "second try" not in prompts[0]
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert [(t.id, t.status) for t in store.list()] == [(1, "queued"), (2, "done"), (3, "done"), (4, "done")]
-        # Each closed attempt is in the history like any finished task, and keeps its notes.
+        # Each closed attempt is in the history as closed, not finished, and keeps its notes.
+        rows = store.db.execute("SELECT task_id, text FROM history WHERE kind='task_closed' ORDER BY id").fetchall()
+        assert rows == [(2, "superseded by a re-run"), (3, "superseded by a re-run")]
         rows = store.db.execute("SELECT task_id FROM history WHERE kind='task_done' ORDER BY id").fetchall()
-        assert rows == [(2,), (3,), (4,)]
+        assert rows == [(4,)]
         assert store.notes(1) == ["other note"] and store.notes(2) == ["first try"]
         assert store.notes(3) == ["second try"] and store.notes(4) == []
 
@@ -135,7 +137,13 @@ def test_the_prompt_says_the_tasks_block_is_context_not_the_task():
         < prompt.index(line)
         < prompt.index('- When the task is complete, write done "summary".')
     )
-    for word in ("Tasks: block", "#ID [status] title", "task activate ID", "task done ID"):
+    for word in (
+        "Tasks: block",
+        "unfinished tasks, yours included",
+        "#ID [status] title",
+        "task activate ID",
+        "task done ID",
+    ):
         assert word in line
 
 
@@ -179,8 +187,8 @@ def run_live_with_a_second_run_during_it(monkeypatch, tmp_path, second_args):
 
 
 def test_a_second_live_run_of_the_same_text_while_the_first_acts_leaves_its_task_active(monkeypatch, tmp_path):
-    # Public #3034 review: the first run is refused nothing; the second is refused by the
-    # acting lock and must have touched nothing, neither the first task nor a row of its own.
+    # Public #3034 review: the second run is refused by the acting lock and must have
+    # touched nothing, neither the acting run's task nor a row of its own.
     code, rows = run_live_with_a_second_run_during_it(
         monkeypatch, tmp_path, ["run", "--live", "--yes-live", "--text", "same job", "--no-tap"]
     )
@@ -188,7 +196,6 @@ def test_a_second_live_run_of_the_same_text_while_the_first_acts_leaves_its_task
 
 
 def test_a_dry_run_of_the_same_text_beside_an_acting_run_does_not_close_its_task(monkeypatch, tmp_path):
-    # A dry-run takes no lock and runs beside the acting run; that run's task is not an
-    # earlier attempt of it. (The dry-run registers its own row, as any new request does.)
+    # The dry-run takes no lock and runs beside the acting run. It must not close that run's task.
     code, rows = run_live_with_a_second_run_during_it(monkeypatch, tmp_path, ["run", "--text", "same job", "--no-tap"])
     assert code == 0 and dict(rows)[1] != "done" and 2 in dict(rows)
