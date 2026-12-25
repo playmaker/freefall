@@ -1160,11 +1160,20 @@ async def _run_async(args, cfg: Config) -> int:
                 brain.carry_sends(earlier)
                 brain.user_idle = monitor.idle_for if monitor else None
                 current.brain = brain
+            # A request that stopped on max_turns stayed active, the next run queued
+            # it, and every later prompt listed each earlier attempt (public #3034):
+            # running the same request again closes those. Another unfinished task
+            # stays queued for task activate.
+            stale = tasks.unfinished(text)
+            for old in stale:
+                tasks.done(old.id)
             # The database outlives this process. A new request owns its notes,
             # even if a previous command left an unfinished task active.
             request = tasks.add(text, activate=True)
             brain.note_task_id = request.id
             out(f"task {i + 1}/{n}: {text}" if n > 1 else f"task: {text}")
+            if stale:
+                out(f"earlier unfinished tasks with this title closed: {', '.join(f'#{t.id}' for t in stale)}")
             result = await brain.run(text)
             results.append(result)
             # The planner can activate another task or finish this one explicitly.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,6 +126,14 @@ class TaskStore:
             rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status=? ORDER BY id", (status,))
         else:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
+        return [self._row(r) for r in rows]
+
+    def unfinished(self, title: str) -> Sequence[Task]:
+        """The active and queued tasks with this title, oldest first.
+        Sequence, not list: in this class body `list` is the method above."""
+        rows = self.db.execute(
+            "SELECT id, title, status FROM tasks WHERE title=? AND status!='done' ORDER BY id", (title,)
+        )
         return [self._row(r) for r in rows]
 
     def recent(self, limit: int) -> list[Task]:
